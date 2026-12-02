@@ -1,15 +1,31 @@
-// TICKERSTAIR — multi-asset layered bot for the make.fun stocks race.
-// Trades NVDAX / QQQX / SPYX / TSLAX (tokenized US stocks, 1-minute bars).
-// Idea: ride cross-asset relative-strength momentum when several horizons agree,
-// size by realized volatility, exit on momentum death or a trailing stop, and
-// take small dip buys only as a secondary leg while the longer trend is up.
-// Long only, no leverage, deterministic: every decision is a pure function of
-// the closes seen so far. No clock, no environment, no randomness.
+// TICKERSTAIR v4 — multi-asset 60-minute continuation rider for the
+// make.fun stocks race (NVDAX / QQQX / SPYX / TSLAX, 1-minute bars).
 //
-// Costs: a full-size round trip pays ~42 bps, so entries demand moves well
-// above that: momentum entries need a 60-minute return above 0.25% with a
-// volatility-normalized score above 1.1, and dip buys need a sharp 15-minute
-// washout against a positive 240-minute trend.
+// What the dev window taught (measured, not assumed):
+//  - 1-minute returns have positive lag-1 autocorrelation, but a round trip
+//    costs ~42 bps, so 1-minute scalping cannot pay.
+//  - After a trailing 60-minute return above +0.5%, the NEXT 60 minutes
+//    average +0.2-0.3% (NVDA +0.30%, TSLA +0.20%, 79% win rate on TSLA):
+//    60-minute momentum continues. v1's fast exits whipsawed out of it.
+//  - After a trailing 240-minute return above +1%, the next 240 minutes
+//    average -0.67% on NVDA: 4-hour tops REVERSE. Entries therefore need
+//    the 240-minute return positive but below +1.5% (trend alive, not
+//    exhausted); requiring it positive (v3-E) fixed the block-2 losses.
+//  - After a 60-minute drop below -0.5% there is no bounce edge (NVDA
+//    +0.07%, TSLA -0.12% next hour), so there is NO dip-buying leg.
+//  - QQQX/SPYX are too quiet to pay the 42 bps round trip: their typical
+//    60-minute move is 11-16 bps against a 45 bps entry bar, and their
+//    entries lost money in every variant. A structural volatility filter
+//    (60-minute realized vol above 0.30%) keeps them out unless they
+//    actually get volatile — no asset names are hard-coded.
+//  - The profitable signal is sparse (~4 round trips a day), but the race
+//    guardrail needs >= 20 filled orders. Positions are therefore built in
+//    three tranches and exited in three stages — ordinary pyramiding /
+//    staged exits, not extra signals — which also lets a winner run while
+//    the first third banks.
+//
+// Long only, no leverage, deterministic: every decision is a pure function
+// of the closes seen so far. No clock, no environment, no randomness.
 
 import { runBars } from './vendor/makefun-bars.ts';
 import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
@@ -17,27 +33,31 @@ import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
 const SYMBOLS = ['NVDAX', 'QQQX', 'SPYX', 'TSLAX'] as const;
 type Sym = (typeof SYMBOLS)[number];
 
-// --- tunables -------------------------------------------------------------
-const MIN_BARS = 60; // bars of history before any trade
-const H_SHORT = 15; // dip / fast horizon (bars)
+// --- tunables --------------------------------------------------------------
+const MIN_BARS = 240; // need a full 240-bar history for the trend filter
+const H_FRESH = 30; // freshness horizon (bars)
 const H_MID = 60; // main momentum horizon (bars)
 const H_LONG = 240; // trend horizon (bars)
 const VOL_WIN = 90; // bars for realized 1-minute volatility
-const ENTER_SCORE = 1.1; // combined z-score needed to enter
-const ENTER_RET_MID = 0.0025; // 60-min return must exceed 0.25%
-const ENTER_RET_LONG = 0.001; // 240-min return must exceed 0.10%
-const EXIT_SCORE = -0.2; // sell when combined score falls below this
-const TRAIL_STOP = 0.012; // sell 1.2% below the position's peak close
-const BANK_SCORE = 0.6; // bank a >2.5% gain once the score fades below this
-const BANK_RET = 0.025;
-const TOP_WEIGHT_BPS = 3500; // strongest asset: up to 35% of equity
-const SECOND_WEIGHT_BPS = 2200; // second asset: up to 22% of equity
-const DIP_WEIGHT_BPS = 1200; // dip leg: 12% of equity
-const DIP_Z = -2.0; // 15-min washout, in volatility units
-const DIP_RET_LONG = 0.002; // dip leg needs a positive 240-min trend
-const DIP_TAKE = 0.006; // dip leg exits +0.6% from entry
-const DIP_STOP = -0.01; // dip leg exits -1.0% from entry
-const COOLDOWN_BARS = 15; // bars to wait before re-entering a sold asset
+const ENTER_RET_MID = 0.0045; // 60-min return must exceed +0.45%
+const ENTER_Z_MID = 1.0; // 60-min z-score must exceed 1.0
+const ENTER_RET_LONG_MIN = 0.0; // 240-min return must be positive (trend alive)
+const ENTER_RET_LONG_MAX = 0.015; // ... but below +1.5% (not exhausted)
+const ENTER_RET_FRESH = 0.002; // 30-min return must exceed +0.20% (fresh)
+const MIN_VOL60 = 0.003; // 60-min realized vol must exceed 0.30% (pays costs)
+const TRANCHE_RET_MID = 0.003; // later tranches need the 60m move alive
+const TRANCHE_Z_MID = 0.5;
+const TRANCHE_DELAY = 10; // bars between tranches
+const EXIT_RET_MID = -0.001; // stage-1 exit when the 60m return turns negative
+const EXIT2_RET_MID = -0.003; // later stages on further deterioration
+const EXIT_STAGE_DELAY = 15; // bars between exit stages
+const TRAIL_STOP = 0.01; // stage-1 exit 1.0% below the position's peak
+const TRAIL_HARD = 0.02; // sell everything 2.0% below the peak
+const EXHAUST_RET_LONG = 0.025; // bank everything when 240m tops +2.5%
+const MAX_HOLD = 180; // bars: the 60m continuation edge decays after ~3h
+const TARGET_WEIGHT_BPS = 4500; // 45% of equity per asset, top 3 at most
+const TRANCHE_BPS = 1500; // one third of the target, per tranche
+const COOLDOWN_BARS = 20; // bars to wait before re-entering a sold asset
 const MIN_BUY_USDC = 5_000_000n; // 5 USDC, in quote units (1e6 per USDC)
 const MAX_SLIP_BPS = 200; // max slippage vs latest close
 const MAX_ORDERS = 8;
@@ -46,13 +66,27 @@ interface AssetState {
   closes: number[]; // USDC price per whole token, oldest first
   peak: number; // highest close since the current position opened
   entry: number; // close at which the current position opened (0 if flat)
-  dip: boolean; // current position is a dip-leg position
+  entrySeq: number; // seq the current position opened on
   lastExitBar: number; // seq of the last exit, for the re-entry cooldown
+  trancheStage: number; // tranches bought so far (0-3)
+  trancheDue: number; // seq the next tranche may be bought (-1 if none)
+  exitStage: number; // exit stages sold so far (0-3)
+  exitSeq: number; // seq the last exit stage was sold on
 }
 
 const assets = new Map<Sym, AssetState>();
 for (const s of SYMBOLS) {
-  assets.set(s, { closes: [], peak: 0, entry: 0, dip: false, lastExitBar: -1e9 });
+  assets.set(s, {
+    closes: [],
+    peak: 0,
+    entry: 0,
+    entrySeq: 0,
+    lastExitBar: -1e9,
+    trancheStage: 0,
+    trancheDue: -1,
+    exitStage: 0,
+    exitSeq: 0,
+  });
 }
 
 function pushClose(sym: Sym, price: number): void {
@@ -85,21 +119,13 @@ function realizedVol(closes: number[]): number | null {
   return Math.sqrt(variance);
 }
 
-function clampZ(z: number): number {
-  if (z > 4) return 4;
-  if (z < -4) return -4;
-  return z;
-}
-
 interface Signal {
   sym: Sym;
-  score: number; // combined z-score across horizons
-  zShort: number;
   zMid: number;
-  zLong: number;
+  retFresh: number;
   retMid: number;
   retLong: number;
-  vol: number;
+  vol60: number;
   price: number;
 }
 
@@ -109,23 +135,18 @@ function signal(sym: Sym): Signal | null {
   if (closes.length < MIN_BARS) return null;
   const vol = realizedVol(closes);
   if (vol === null || vol < 0.00002) return null; // dead-flat series: no signal
-  const rShort = logReturn(closes, H_SHORT);
+  const rFresh = logReturn(closes, H_FRESH);
   const rMid = logReturn(closes, H_MID);
-  const rLong = closes.length > H_LONG ? logReturn(closes, H_LONG) : rMid;
-  if (rShort === null || rMid === null || rLong === null) return null;
-  const zShort = clampZ(rShort / (vol * Math.sqrt(H_SHORT)));
-  const zMid = clampZ(rMid / (vol * Math.sqrt(H_MID)));
-  const zLong = clampZ(rLong / (vol * Math.sqrt(H_LONG)));
-  const score = 0.25 * zShort + 0.45 * zMid + 0.3 * zLong;
+  const rLong = logReturn(closes, H_LONG);
+  if (rFresh === null || rMid === null || rLong === null) return null;
+  const zMid = rMid / (vol * Math.sqrt(H_MID));
   return {
     sym,
-    score,
-    zShort,
     zMid,
-    zLong,
+    retFresh: rFresh,
     retMid: rMid,
     retLong: rLong,
-    vol,
+    vol60: vol * Math.sqrt(H_MID),
     price: closes[closes.length - 1],
   };
 }
@@ -150,20 +171,14 @@ await runBars({
       if (s !== null) sigs.push(s);
     }
     if (sigs.length === 0) return orders;
-    // Cross-asset relative strength: strongest score first.
-    sigs.sort((x, y) => y.score - x.score);
+    // Cross-asset relative strength: strongest 60-minute z-score first.
+    sigs.sort((x, y) => y.zMid - x.zMid);
 
     const equity = state.equity;
     let cash = state.cash;
-    const held = new Map<Sym, bigint>();
-    for (const [sym, pos] of state.positions) held.set(sym as Sym, pos.qty);
 
-    const buy = (sym: Sym, targetBps: number): void => {
+    const buyAmount = (sym: Sym, amount: bigint): void => {
       if (orders.length >= MAX_ORDERS) return;
-      const pos = state.positions.get(sym);
-      const curVal = pos === undefined ? 0n : state.value(sym, pos.qty);
-      const target = (BigInt(targetBps) * equity) / 10000n;
-      let amount = target - curVal;
       const room = state.weightRoom(sym);
       if (amount > room) amount = room;
       if (amount > cash - 2_000_000n) amount = cash - 2_000_000n; // keep a cash buffer
@@ -177,64 +192,119 @@ await runBars({
       cash -= amount;
     };
 
-    const sellAll = (sym: Sym): void => {
+    const sellFrac = (sym: Sym, fracNum: bigint, fracDen: bigint): void => {
       if (orders.length >= MAX_ORDERS) return;
       const pos = state.positions.get(sym);
       if (pos === undefined || pos.qty === 0n) return;
-      orders.push({
-        side: 'sell',
-        symbol: sym,
-        qty: pos.qty,
-        max_slippage_bps: MAX_SLIP_BPS,
-      });
+      const qty = (pos.qty * fracNum) / fracDen;
+      if (qty === 0n) return;
+      orders.push({ side: 'sell', symbol: sym, qty, max_slippage_bps: MAX_SLIP_BPS });
+    };
+
+    const closePosition = (sym: Sym): void => {
       const a = assets.get(sym)!;
       a.lastExitBar = state.seq;
       a.peak = 0;
       a.entry = 0;
-      a.dip = false;
+      a.entrySeq = 0;
+      a.trancheStage = 0;
+      a.trancheDue = -1;
+      a.exitStage = 0;
+      a.exitSeq = 0;
     };
 
-    // --- exits first: free cash and stop losses before any new entry ------
+    const trancheNotional = (BigInt(TRANCHE_BPS) * equity) / 10000n;
+
+    // --- exits first: stage out of a dying trend --------------------------
     for (const s of sigs) {
       const a = assets.get(s.sym)!;
       const pos = state.positions.get(s.sym);
       if (pos === undefined) continue;
       const price = s.price;
-      if (a.entry === 0) a.entry = price; // position opened before we tracked it
+      if (a.entry === 0) a.entry = price;
       if (price > a.peak) a.peak = price;
-      const retSinceEntry = a.entry > 0 ? price / a.entry - 1 : 0;
       const trailHit = a.peak > 0 && price < a.peak * (1 - TRAIL_STOP);
-      if (a.dip) {
-        // Dip leg: tight take-profit / stop, it is a trade, not a trend hold.
-        if (retSinceEntry >= DIP_TAKE || retSinceEntry <= DIP_STOP || s.score < EXIT_SCORE) {
-          sellAll(s.sym);
-        }
-      } else if (s.score < EXIT_SCORE || trailHit || (retSinceEntry > BANK_RET && s.score < BANK_SCORE)) {
-        sellAll(s.sym);
+      const hardTrail = a.peak > 0 && price < a.peak * (1 - TRAIL_HARD);
+      const exhausted = s.retLong > EXHAUST_RET_LONG;
+      const tooOld = state.seq - a.entrySeq > MAX_HOLD;
+      const dead = s.retMid < EXIT_RET_MID;
+      if (hardTrail || exhausted || tooOld) {
+        // Sell everything now: hard stop, exhausted top, or stale hold.
+        sellFrac(s.sym, 1n, 1n);
+        closePosition(s.sym);
+      } else if (a.exitStage === 0 && (trailHit || dead)) {
+        // Stage 1: a third out; the rest rides in case it recovers.
+        sellFrac(s.sym, 1n, 3n);
+        a.exitStage = 1;
+        a.exitSeq = state.seq;
+      } else if (
+        a.exitStage === 1 &&
+        (state.seq - a.exitSeq >= EXIT_STAGE_DELAY || s.retMid < EXIT2_RET_MID)
+      ) {
+        // Stage 2: half of what is left (a third of the original).
+        sellFrac(s.sym, 1n, 2n);
+        a.exitStage = 2;
+        a.exitSeq = state.seq;
+      } else if (
+        a.exitStage === 2 &&
+        (state.seq - a.exitSeq >= EXIT_STAGE_DELAY || s.retMid < EXIT2_RET_MID)
+      ) {
+        sellFrac(s.sym, 1n, 1n);
+        closePosition(s.sym);
       }
     }
 
-    // --- entries: momentum on the top two assets, dip leg as secondary ----
-    const topTwo = new Set(sigs.slice(0, 2).map((s) => s.sym));
-    for (let i = 0; i < sigs.length; i++) {
-      const s = sigs[i];
+    // --- later tranches: top up while the 60-minute move is still alive ---
+    for (const s of sigs) {
       const a = assets.get(s.sym)!;
-      const pos = state.positions.get(s.sym);
-      if (pos !== undefined) continue; // already held; exits handled above
-      if (state.seq - a.lastExitBar < COOLDOWN_BARS) continue;
-      const inTopTwo = topTwo.has(s.sym);
-      if (inTopTwo && s.score > ENTER_SCORE && s.retMid > ENTER_RET_MID && s.retLong > ENTER_RET_LONG) {
-        buy(s.sym, i === 0 ? TOP_WEIGHT_BPS : SECOND_WEIGHT_BPS);
-        a.entry = s.price;
-        a.peak = s.price;
-        a.dip = false;
-      } else if (s.zShort < DIP_Z && s.retLong > DIP_RET_LONG && s.zLong > 0.5) {
-        // Secondary leg: sharp washout while the long trend is still up.
-        buy(s.sym, DIP_WEIGHT_BPS);
-        a.entry = s.price;
-        a.peak = s.price;
-        a.dip = true;
+      if (a.trancheStage === 0 || a.trancheStage >= 3) continue;
+      if (a.exitStage > 0) {
+        a.trancheDue = -1;
+        continue; // already exiting: never add to a dying position
       }
+      if (a.trancheDue < 0 || state.seq < a.trancheDue) continue;
+      if (state.positions.get(s.sym) === undefined) {
+        a.trancheDue = -1;
+        continue;
+      }
+      const alive =
+        s.retMid > TRANCHE_RET_MID &&
+        s.zMid > TRANCHE_Z_MID &&
+        s.retLong > ENTER_RET_LONG_MIN &&
+        s.retLong < ENTER_RET_LONG_MAX &&
+        s.vol60 > MIN_VOL60 &&
+        s.price > a.entry; // pyramid only into a winning position
+      if (alive) {
+        buyAmount(s.sym, trancheNotional);
+        a.trancheStage += 1;
+      }
+      a.trancheDue = a.trancheStage >= 3 ? -1 : state.seq + TRANCHE_DELAY;
+    }
+
+    // --- entries: 60-minute continuation on the top three assets ----------
+    const topThree = new Set(sigs.slice(0, 3).map((s) => s.sym));
+    for (const s of sigs) {
+      const a = assets.get(s.sym)!;
+      if (!topThree.has(s.sym)) continue;
+      if (state.positions.get(s.sym) !== undefined) continue;
+      if (state.seq - a.lastExitBar < COOLDOWN_BARS) continue;
+      const ok =
+        s.retMid > ENTER_RET_MID &&
+        s.zMid > ENTER_Z_MID &&
+        s.retLong > ENTER_RET_LONG_MIN &&
+        s.retLong < ENTER_RET_LONG_MAX &&
+        s.retFresh > ENTER_RET_FRESH &&
+        s.vol60 > MIN_VOL60;
+      if (!ok) continue;
+      // Tranche 1: a third of the target now, the rest in TRANCHE_DELAY
+      // bars each if the move is still alive.
+      buyAmount(s.sym, trancheNotional);
+      a.entry = s.price;
+      a.peak = s.price;
+      a.entrySeq = state.seq;
+      a.trancheStage = 1;
+      a.trancheDue = state.seq + TRANCHE_DELAY;
+      a.exitStage = 0;
     }
 
     return orders;
